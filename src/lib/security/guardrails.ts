@@ -146,7 +146,7 @@ export function computeCartHash(
 ): string {
   const canonicalCart = items
     .map(({ dishId, qty }) => `${dishId}:${qty}`)
-    .sort((left, right) => left.localeCompare(right))
+    .sort()
     .join("|");
   return createHash("sha256").update(canonicalCart).digest("hex");
 }

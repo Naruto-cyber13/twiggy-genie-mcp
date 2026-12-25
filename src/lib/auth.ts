@@ -60,6 +60,23 @@ export function hashBearerToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+export async function getUserByBearerToken(token: string): Promise<PublicUser | null> {
+  const tokenHash = hashBearerToken(token);
+  const now = new Date();
+  const result = await getDb()
+    .select({ user: users })
+    .from(apiTokens)
+    .innerJoin(users, eq(apiTokens.userId, users.id))
+    .where(
+      and(
+        eq(apiTokens.tokenHash, tokenHash),
+        or(isNull(apiTokens.expiresAt), gt(apiTokens.expiresAt, now)),
+      ),
+    )
+    .limit(1);
+  return result[0] ? toPublicUser(result[0].user) : null;
+}
+
 export function createSignedSession(userId: string, expiresAt = Date.now() + SESSION_MAX_AGE_SECONDS * 1000): string {
   const payload = `${userId}:${expiresAt}`;
   const encodedPayload = Buffer.from(payload).toString("base64url");
@@ -126,21 +143,7 @@ export async function getUserFromBearerToken(request: Request): Promise<PublicUs
   const authorization = request.headers.get("authorization");
   const match = authorization?.match(/^Bearer\s+(\S+)$/i);
   if (!match) return null;
-
-  const tokenHash = hashBearerToken(match[1]);
-  const now = new Date();
-  const result = await getDb()
-    .select({ user: users })
-    .from(apiTokens)
-    .innerJoin(users, eq(apiTokens.userId, users.id))
-    .where(
-      and(
-        eq(apiTokens.tokenHash, tokenHash),
-        or(isNull(apiTokens.expiresAt), gt(apiTokens.expiresAt, now)),
-      ),
-    )
-    .limit(1);
-  return result[0] ? toPublicUser(result[0].user) : null;
+  return getUserByBearerToken(match[1]);
 }
 
 export async function getAuthenticatedUser(request: Request): Promise<PublicUser | null> {

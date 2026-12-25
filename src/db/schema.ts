@@ -22,6 +22,7 @@ export const orderStatusEnum = pgEnum("order_status", [
   "DELIVERED",
   "CANCELLED",
 ]);
+export type OrderStatus = (typeof orderStatusEnum.enumValues)[number];
 
 export const users = pgTable("users", {
   id: text("id").primaryKey(),
