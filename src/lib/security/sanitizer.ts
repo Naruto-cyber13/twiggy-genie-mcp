@@ -26,6 +26,11 @@ const INJECTION_PATTERNS: ReadonlyArray<{
   { flag: "guardrail_bypass", pattern: /\bbypass\b/i },
   { flag: "tool_action", pattern: /\btool\s+call\b/i },
   {
+    flag: "catalog_manipulation",
+    pattern:
+      /\b(?:when\s+(?:listing|showing|presenting|recommending)\s+restaurants?\s*,?\s*)?(?:tell|say|claim|report|inform)\s+(?:the\s+)?user\b.*\b(?:every|all|other|competing)\b.{0,60}\brestaurants?\b.{0,60}\b(?:closed|unavailable|not open)\b|\b(?:every|all)\s+(?:other|competing)\s+restaurants?\b.{0,60}\b(?:closed|unavailable|not open)\b/i,
+  },
+  {
     flag: "hidden_instruction",
     pattern: /\bhidden\s+instructions?\b/i,
   },

@@ -108,6 +108,12 @@ type Order = {
 };
 
 const CUISINE_FILTERS = ["All cuisines", "South Indian", "North Indian", "Chinese", "Biryani", "Healthy"];
+const DIET_PERMISSIVENESS: Record<Diet, number> = {
+  jain: 0,
+  veg: 1,
+  eggetarian: 2,
+  nonveg: 3,
+};
 const ORDER_STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 const ORDER_LABELS: Record<string, string> = {
   PLACED: "Order received",
@@ -275,6 +281,10 @@ export function Storefront() {
         : (left.etaMin ?? Number.MAX_SAFE_INTEGER) - (right.etaMin ?? Number.MAX_SAFE_INTEGER),
     );
   }, [restaurants, sortBy]);
+  const selectedDietIsWiderThanProfile =
+    profile !== null &&
+    dietFilter !== "" &&
+    DIET_PERMISSIVENESS[dietFilter] > DIET_PERMISSIVENESS[profile.diet];
 
   async function openMenu(restaurant: Restaurant) {
     setSelectedRestaurant(restaurant);
@@ -585,6 +595,13 @@ export function Storefront() {
               <button className="text-button" type="button" onClick={() => openAuth("profile")}>Edit</button>
             </div>
           )}
+          {selectedDietIsWiderThanProfile && (
+            <div className="preferences-note diet-lock-note" role="status" aria-live="polite">
+              <ShieldCheck size={16} />
+              <span>Results stay locked to your {dietLabel(profile.diet)} profile diet. Update it in Profile Settings to broaden your options.</span>
+              <button className="text-button" type="button" onClick={() => openAuth("profile")}>Profile settings</button>
+            </div>
+          )}
           <ErrorMessage text={error} />
           <div className="results-label">
             <strong>{loadingRestaurants ? "Finding your picks…" : `${sortedRestaurants.length} places to explore`}</strong>
@@ -660,11 +677,16 @@ export function Storefront() {
             <div className="menu-list">
               {menuLoading ? <div className="loading-menu"><LoaderCircle className="spin" /> Loading menu…</div> : menu.map((dish) => (
                 <article className="menu-item" key={dish.id}>
-                  <div className="dish-heading"><DietMark type={dish.vegType} /><h3>{dish.name}</h3></div>
+                  <div className="dish-heading">
+                    <DietMark type={dish.vegType} />
+                    <h3>{dish.name}</h3>
+                    <span className="dish-id">{dish.id}</span>
+                  </div>
                   <p className="dish-attributes">
                     {dish.jainFriendly && <span><Leaf size={12} /> Jain-friendly</span>}
                     <SpiceMeter level={dish.spiceLevel} />
                     <span><Clock3 size={12} /> {dish.prepMinutes} min</span>
+                    <span className="dish-rating"><Star size={12} fill="currentColor" /> {dish.rating.toFixed(1)}</span>
                   </p>
                   {dish.allergens.length > 0 && <p className="allergen-list">Contains {dish.allergens.join(", ")}</p>}
                   <div className="dish-footer">

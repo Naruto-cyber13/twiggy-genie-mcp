@@ -200,13 +200,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .menu-list, .cart-items, .order-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .menu-item { padding: 15px 1px; border-bottom: 1px solid #edeee9; }
 .dish-heading { display: flex; align-items: center; gap: 8px; }
-.dish-heading h3 { margin: 0; font-size: 13px; }
+.dish-heading h3 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.dish-id { flex: none; border-radius: 20px; padding: 3px 6px; background: #f3f5f1; color: #879189; font-size: 8px; font-weight: 700; letter-spacing: .2px; }
 .diet-mark { width: 14px; height: 14px; flex: none; display: inline-grid; place-items: center; border: 1px solid #4f9258; border-radius: 3px; }
 .diet-mark i { width: 6px; height: 6px; border-radius: 50%; background: #4f9258; }
 .nonveg-mark { border-color: #b75848; }.nonveg-mark i { background: #b75848; }
 .dish-attributes { display: flex; align-items: center; gap: 11px; margin: 8px 0 0 22px; color: #879189; font-size: 9px; }
 .dish-attributes span { display: inline-flex; align-items: center; gap: 4px; }
 .dish-attributes svg { color: #768f63; }
+.dish-attributes .dish-rating { color: #c58d31; font-weight: 800; }
+.dish-attributes .dish-rating svg { color: inherit; }
 .spice-meter { color: #9d704b !important; }
 .allergen-list { margin: 8px 0 0 22px; color: #8a6d5a; font-size: 9px; }
 .dish-footer { display: flex; align-items: center; justify-content: space-between; margin: 13px 0 0 22px; }
