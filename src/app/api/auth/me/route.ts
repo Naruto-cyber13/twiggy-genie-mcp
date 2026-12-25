@@ -8,6 +8,7 @@ import { normalizeAllergens, normalizeDiet } from "@/lib/security/guardrails";
 
 const profilePatchSchema = z
   .object({
+    name: z.string().trim().min(1).max(120).optional(),
     address: z.string().trim().max(500).nullable().optional(),
     city: z.string().optional(),
     diet: z.string().optional(),
@@ -56,6 +57,7 @@ export async function PATCH(request: Request): Promise<Response> {
 
   const update: Partial<typeof users.$inferInsert> = {};
   const { data } = parsed;
+  if (data.name !== undefined) update.name = data.name;
   if (data.address !== undefined) update.address = data.address;
   if (data.city !== undefined) {
     const city = normalizeCity(data.city);
