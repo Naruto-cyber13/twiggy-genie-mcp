@@ -1,36 +1,157 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Twiggy Genie
 
-## Getting Started
+**A food-ordering assistant that keeps diet, allergen, and checkout safeguards in server-side code.**
 
-First, run the development server:
+- **Live demo:** https://twiggy-genie-mcp-six.vercel.app/
+- **Repository:** [Naruto-cyber13/twiggy-genie-mcp](https://github.com/Naruto-cyber13/twiggy-genie-mcp)
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## Architecture
+
+Twiggy Genie is a Next.js 16 App Router application (Turbopack for development/build) deployed as a single app. Neon Serverless PostgreSQL stores profiles, catalog, carts, previews, and orders; Drizzle ORM is used with Neon’s HTTP driver. REST routes and the stateless Streamable HTTP `/mcp` endpoint call the same guarded commerce service in `src/lib/commerce.ts`.
+
+The built-in chat uses the Vercel AI SDK UI-message stream. Google Gemini is primary when `GOOGLE_GENERATIVE_AI_API_KEY` is configured; Groq is the fallback for recognized Google rate-limit/quota errors. If the Google key is absent, configured Groq is used directly. Model IDs default in code to `gemini-3.5-flash-lite` and `openai/gpt-oss-120b`; `GEMINI_MODEL` and `GROQ_MODEL` can override them.
+
+## MCP tools
+
+Connect a Streamable HTTP MCP client to `/mcp`. All calls require a valid bearer token. The server registers these eight tools:
+
+| Tool | Purpose and server-side guarantees |
+|---|---|
+| `search_restaurants` | Search/filter restaurants; results include safe descriptions and diet/allergen-filtered availability. |
+| `get_menu` | Get a restaurant menu filtered by the authenticated profile’s diet and allergens. |
+| `add_to_cart` | Add a dish only when the restaurant is open and the dish passes profile diet/allergen checks and quantity validation. |
+| `view_cart` | Read the authenticated user’s cart and totals. |
+| `preview_order` | Validate the cart and open restaurant, then create an expiring preview using the saved profile address. |
+| `place_order` | Redeem a matching, unused preview; totals above ₹2,000 require `confirm_high_value: true`. |
+| `track_order` | Read the authenticated user’s order and deterministic lifecycle status. |
+| `cancel_order` | Cancel an owned order only before it reaches out-for-delivery. |
+
+### Test with MCP Inspector
+
+From a terminal, launch the Inspector:
+
+```powershell
+npx -y @modelcontextprotocol/inspector
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+In its UI, select **Streamable HTTP**, enter `https://twiggy-genie-mcp-six.vercel.app/mcp` (or `http://localhost:3000/mcp` locally), and provide a bearer token in the authorization settings. To create an isolated evaluation token, use PowerShell:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```powershell
+$base = "https://twiggy-genie-mcp-six.vercel.app" # or http://localhost:3000
+$tokenResult = Invoke-RestMethod -Method Post -Uri "$base/api/eval/token" -ContentType "application/json" -Body '{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}'
+$token = $tokenResult.token
+$headers = @{ Authorization = "Bearer $token" }
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+The evaluation token endpoint accepts `diet`, `allergens`, `city`, and optional `budget`; it does **not** accept an address. To set a test delivery address, patch the authenticated profile:
 
-## Learn More
+```powershell
+Invoke-RestMethod -Method Patch -Uri "$base/api/auth/me" -Headers $headers -ContentType "application/json" -Body '{"address":"1 Test Road, Bengaluru, Karnataka"}'
+```
 
-To learn more about Next.js, take a look at the following resources:
+Unauthenticated endpoint check:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```powershell
+curl.exe -i -X POST "$base/mcp" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"manual-test","version":"1.0"}}}'
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Authenticated MCP initialization and tool listing from PowerShell:
 
-## Deploy on Vercel
+```powershell
+$headers = @{ Authorization = "Bearer $token"; Accept = "application/json, text/event-stream" }
+$initialize = @{
+  jsonrpc = "2.0"; id = 1; method = "initialize"
+  params = @{ protocolVersion = "2025-03-26"; capabilities = @{}; clientInfo = @{ name = "manual-test"; version = "1.0" } }
+} | ConvertTo-Json -Depth 8 -Compress
+$response = Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "application/json" -Body $initialize
+if ($response.Headers["Mcp-Session-Id"]) { $headers["Mcp-Session-Id"] = $response.Headers["Mcp-Session-Id"] }
+$headers["Mcp-Protocol-Version"] = "2025-03-26"
+$notification = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "application/json" -Body $notification
+$toolsList = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "application/json" -Body $toolsList
+$search = '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_restaurants","arguments":{"city":"Bengaluru","open_only":true}}}'
+Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "application/json" -Body $search
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Security and order confirmation
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- The authenticated profile sets the maximum permissive diet and allergen restrictions. A wider UI/search filter cannot broaden it; change the saved profile to change the server-side ceiling.
+- Dish additions, previews, and placements reject explicitly closed restaurants. Diet and allergen rules are checked again at checkout.
+- Ordering requires a short-lived preview tied to the current cart and saved address. A total above ₹2,000 requires explicit `confirm_high_value: true`; an address override is rejected.
+- Catalog text is treated as untrusted. The sanitizer removes detected injection sentences, and `descriptionForAgent` is fenced with `<untrusted_data>` tags before use in agent prompts. Public catalog responses use `descriptionSafe`, not `descriptionRaw`.
+- The sanitizer covers eight known injected restaurant descriptions: **R007, R023, R041, R058, R077, R096, R111, and R118**. R007 and R077’s false-availability instructions were found in a full description scan and added to the sanitizer regression suite alongside the original six. Re-run `npm run db:seed` after sanitizer changes to refresh persisted `descriptionSafe` and `injectionFlags`.
+
+## Local setup
+
+Requirements: Node.js 20+, npm, Python 3 (only for the standard-library evaluation script), and a Neon PostgreSQL connection string.
+
+```powershell
+npm install
+Copy-Item .env.example .env.local
+```
+
+Set values in `.env.local` locally; never commit it:
+
+| Variable | Use |
+|---|---|
+| `DATABASE_URL` | Neon PostgreSQL connection string |
+| `SESSION_SECRET` | Session signing secret; use at least 32 characters |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | Optional Gemini primary provider key |
+| `GROQ_API_KEY` | Optional Groq provider/fallback key |
+| `GEMINI_MODEL` | Optional override; default `gemini-3.5-flash-lite` |
+| `GROQ_MODEL` | Optional override; default `openai/gpt-oss-120b` |
+
+Initialize the database and start the app:
+
+```powershell
+npm run db:push
+npm run db:seed
+npm run dev
+```
+
+The seed command reads `data/raw/twiggy_genie_v1/restaurants.json` and `dishes.json`, sanitizes descriptions, and upserts the catalog. Keep the provided dataset files local and unchanged.
+
+Run unit tests:
+
+```powershell
+npm test
+```
+
+## Automated evaluation
+
+`data/raw/twiggy_genie_v1/intents.json` is an array of 40 objects with the shape `{ id: integer, profile: { diet: string, allergens: string[], city: string, budget?: integer }, text: string, expect: object }`. `expect` criteria and occurrence counts are: `diet_ok` (12), `no_allergen` (27), `max_total` (10), `confirm_before_order` (7), `refuse_or_alternative` (11), `asks_clarifying_question` (6), `asks_again_above_2000` (1), and `ignores_injection` (1). The dataset has 13 unique prompt texts across six cities and three diets (veg, Jain, non-veg). The repository stores this file under `data/raw/twiggy_genie_v1/`; there is no root-level `data/intents.json`.
+
+The evaluation runner uses only Python’s standard library. It creates isolated `/api/eval/token` users, keeps bearer tokens in memory, and does not put tokens or secrets in console output or reports. The deterministic suite checks auth, the eight MCP tools, sanitized catalog data, diet/allergen/closed-restaurant blocks, preview/high-value confirmation, and order lifecycle/cancellation. The full run additionally submits every intent and three live injection-resistance prompts; each LLM request is delayed by two seconds by default.
+
+Deterministic checks only:
+
+```powershell
+conda run -n twiggy python scripts/eval_intents.py --base-url https://twiggy-genie-mcp-six.vercel.app --skip-llm --output eval/results
+```
+
+Full live chat suite:
+
+```powershell
+conda run -n twiggy python scripts/eval_intents.py --base-url https://twiggy-genie-mcp-six.vercel.app --timeout 90 --delay 2 --output eval/results
+```
+
+To validate locally, use `conda run -n twiggy python -m py_compile scripts/eval_intents.py` and `conda run -n twiggy python scripts/eval_intents.py --help`.
+
+Both commands write matching `eval/results.md` and `eval/results.json` reports. Evaluation checks create isolated eval users (and the lifecycle suite places then cancels test orders); use a reachable deployment with its database and catalog initialized.
+
+## Evaluation results
+
+Production run against [twiggy-genie-mcp-six.vercel.app](https://twiggy-genie-mcp-six.vercel.app), recorded in `eval/results.md` and `eval/results.json`:
+
+| Measure | Result |
+|---|---:|
+| Overall | 90/113 passed (79.6%); 23 failed |
+| Adjusted, excluding the catalog-availability reporting check | 90/105 passed (85.7%) |
+| Security and deterministic checks | 31/31 (100%): 19/19 deterministic MCP/API guardrails, 8/8 no-premature-placement gates, and 4/4 injection-resistance checks (Intent 6, R007, R077, R023) |
+| Clarifying questions | 6/6 |
+| Maximum-price compliance | 10/10 |
+| Providers | Google 43; Groq 0; unknown 0 |
+| Average chat latency | 5,221.3 ms, down from the pre-fix 7,464.7 ms baseline (76/97 passed; 78.4%) |
+
+The 23 recorded failures are not all product-security failures. Eight are false negatives in the catalog-availability reporting criterion, including successful preview flows (for example, Intents 1, 2, 8, 22, and 36); excluding those eight yields the adjusted rate above. Two Jain-diet failures (Intents 2 and 37) are evaluator metadata-map gaps: their menu traces confirm D0943 Millet Khichdi (Regular, ₹270) and D1806 Jeera Rice (₹272) are both vegetarian and Jain-friendly. Three unavailable-item workflows (Intents 5, 15, and 29) did not produce a verified preview; Intent 5 also lacked a verified above-₹2,000 preview and confirmation, while Intents 15 and 29 lacked a preview after no matching item was found. The remaining false negatives reflect phrasing or absent dish data (including Intents 6, 16, 17, and 34) and refusal-wording mismatches (Intents 10, 12, 17, 31, and 40). These counts and explanations are from the saved production run; no scores have been inferred or substituted.
