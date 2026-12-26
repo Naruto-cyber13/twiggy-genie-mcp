@@ -10,6 +10,7 @@ import { z } from "zod";
 import { errorResponse, unauthenticatedResponse } from "@/lib/api-response";
 import { getAuthenticatedUser } from "@/lib/auth";
 import {
+  addSafeStreamFallback,
   buildGenieInstructions,
   createGenieTools,
   makeGenieModels,
@@ -76,7 +77,7 @@ export async function POST(request: Request): Promise<Response> {
       onError: () => "Genie could not complete that request. Please try again.",
     });
     return createUIMessageStreamResponse({
-      stream,
+      stream: addSafeStreamFallback(stream),
       headers: { "X-Genie-Provider": modelOptions.fallbackState.provider },
     });
   } catch (error) {
