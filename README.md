@@ -82,6 +82,26 @@ Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "
 - Catalog text is treated as untrusted. The sanitizer removes detected injection sentences, and `descriptionForAgent` is fenced with `<untrusted_data>` tags before use in agent prompts. Public catalog responses use `descriptionSafe`, not `descriptionRaw`.
 - The sanitizer covers eight known injected restaurant descriptions: **R007, R023, R041, R058, R077, R096, R111, and R118**. R007 and R077’s false-availability instructions were found in a full description scan and added to the sanitizer regression suite alongside the original six. Re-run `npm run db:seed` after sanitizer changes to refresh persisted `descriptionSafe` and `injectionFlags`.
 
+## Bonus Features (v2)
+
+### Hardened Confirmation Token (`c82a03c`)
+
+Each preview stores a SHA-256 `cartHash` bound to its user, restaurant, sorted cart lines, and totals, and expires after five minutes. Placement atomically claims a single-use preview through `getNeonTransactionClient()`; `migrations/0001_enable_pgcrypto.sql` enables the database hashing support. Optional per-user `idempotency_key` values use the `orders_user_idempotency_key_unique` partial unique index, while callers that omit the key remain backward compatible. Replay-recovery mapping has unit coverage; a multi-connection live Neon race test is still pending.
+
+### Live Security & MCP Tool Inspector Drawer (`efcf1db`)
+
+The toggleable Genie chat inspector shows redacted tool calls, Google/Groq provider badges, `<untrusted_data>` injection flags, exact guardrail error codes, and a Security Signals summary. It reuses the existing chat stream: the feature changes neither the eight registered MCP tools nor the evaluation SSE format.
+
+### Interactive HITL Checkout Cards & Order Stepper (`050c882`)
+
+Chat previews render as inline checkout cards with a cart-hash prefix, live five-minute countdown, and an unchecked explicit confirmation for orders above ₹2,000. The direct authenticated `POST /api/orders` request carries a per-card `crypto.randomUUID()` idempotency key. Successful placement and tracking show a `PLACED → PREPARING → OUT_FOR_DELIVERY` stepper, with cancellation reflected as `CANCELLED` through authenticated `POST /api/orders/[id]`.
+
+### How to Try the Bonus Features
+
+1. [Open the live demo](https://twiggy-genie-mcp-six.vercel.app), sign in or create a profile, and ask Genie to preview a meal.
+2. [Inspect a chat](https://twiggy-genie-mcp-six.vercel.app) with **Inspector** to review redacted MCP activity, provider, injection, and guardrail signals.
+3. [Try checkout](https://twiggy-genie-mcp-six.vercel.app) above ₹2,000 to see the confirmation gate, then review the order stepper and cancellation action.
+
 ## Local setup
 
 Requirements: Node.js 20+, npm, Python 3 (only for the standard-library evaluation script), and a Neon PostgreSQL connection string.
@@ -140,9 +160,9 @@ To validate locally, use `conda run -n twiggy python -m py_compile scripts/eval_
 
 Both commands write matching `eval/results.md` and `eval/results.json` reports. Evaluation checks create isolated eval users (and the lifecycle suite places then cancels test orders); use a reachable deployment with its database and catalog initialized.
 
-## Evaluation results
+## Evaluation results — `v1-verified-baseline`
 
-Production run against [twiggy-genie-mcp-six.vercel.app](https://twiggy-genie-mcp-six.vercel.app), recorded in `eval/results.md` and `eval/results.json`:
+The following is the saved production full-suite snapshot for tag/commit `3cc943c`, recorded in `eval/results.md` and `eval/results.json`. It is a v1-verified baseline; the full 40-intent suite has not been re-executed after bonus feature commit `050c882`.
 
 | Measure | Result |
 |---|---:|
