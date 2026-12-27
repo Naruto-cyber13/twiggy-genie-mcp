@@ -66,7 +66,7 @@ sequenceDiagram
   UI-->>User: Inline HITL card, >₹2,000 checkbox starts unchecked
   User->>UI: Explicitly confirm and place
   UI->>API: Authenticated POST /api/orders<br/>confirmationId, highValueConfirmed, idempotencyKey
-  API->>DB: Serializable atomic claim; recheck current cart hash and expiry
+  API->>DB: Serializable atomic claim, recheck current cart hash and expiry
   DB-->>API: Claim once, insert order and lines, clear cart
   API-->>UI: Order result
   UI-->>User: Order status stepper
