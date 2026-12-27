@@ -43,4 +43,5 @@ next-env.d.ts
 data/
 .env.local
 .env
+/AGENTS.md
 

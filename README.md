@@ -22,7 +22,7 @@ Connect a Streamable HTTP MCP client to `/mcp`. All calls require a valid bearer
 | `add_to_cart` | Add a dish only when the restaurant is open and the dish passes profile diet/allergen checks and quantity validation. |
 | `view_cart` | Read the authenticated user’s cart and totals. |
 | `preview_order` | Validate the cart and open restaurant, then create an expiring preview using the saved profile address. |
-| `place_order` | Redeem a matching, unused preview; totals above ₹2,000 require `confirm_high_value: true`. |
+| `place_order` | Redeem a matching, unused five-minute preview with a current-cart hash; optional `idempotency_key` supports same-user retries, and totals above ₹2,000 require `confirm_high_value: true`. |
 | `track_order` | Read the authenticated user’s order and deterministic lifecycle status. |
 | `cancel_order` | Cancel an owned order only before it reaches out-for-delivery. |
 
@@ -86,7 +86,7 @@ Invoke-WebRequest -Method Post -Uri "$base/mcp" -Headers $headers -ContentType "
 
 ### Hardened Confirmation Token (`c82a03c`)
 
-Each preview stores a SHA-256 `cartHash` bound to its user, restaurant, sorted cart lines, and totals, and expires after five minutes. Placement atomically claims a single-use preview through `getNeonTransactionClient()`; `migrations/0001_enable_pgcrypto.sql` enables the database hashing support. Optional per-user `idempotency_key` values use the `orders_user_idempotency_key_unique` partial unique index, while callers that omit the key remain backward compatible. Replay-recovery mapping has unit coverage; a multi-connection live Neon race test is still pending.
+Each preview stores a SHA-256 `cartHash` bound to its user, restaurant, sorted cart lines, and totals, and expires after five minutes. Placement atomically claims a single-use preview through `getNeonTransactionClient()`. The additive `migrations/0001_enable_pgcrypto.sql` migration enables `pgcrypto`, adds nullable `orders.idempotency_key`, and creates the partial unique `orders_user_idempotency_key_unique` index. Optional per-user `idempotency_key` values support same-user retries, while callers that omit the key remain backward compatible. Replay-recovery mapping has unit coverage; a multi-connection live Neon race test is still pending.
 
 ### Live Security & MCP Tool Inspector Drawer (`efcf1db`)
 
@@ -98,9 +98,11 @@ Chat previews render as inline checkout cards with a cart-hash prefix, live five
 
 ### How to Try the Bonus Features
 
-1. [Open the live demo](https://twiggy-genie-mcp-six.vercel.app), sign in or create a profile, and ask Genie to preview a meal.
-2. [Inspect a chat](https://twiggy-genie-mcp-six.vercel.app) with **Inspector** to review redacted MCP activity, provider, injection, and guardrail signals.
-3. [Try checkout](https://twiggy-genie-mcp-six.vercel.app) above ₹2,000 to see the confirmation gate, then review the order stepper and cancellation action.
+1. Open the [live demo](https://twiggy-genie-mcp-six.vercel.app), sign in or create a profile, then ask: **“Show me Jain food in Hyderabad.”**
+2. Click **Inspector** in the Genie chat header to see redacted MCP calls, Gemini/Groq badges, guardrail status, and the live **INJECTION FLAGGED** signal on R058 (Dosa Darbar 58).
+3. Ask Genie to add a dish and preview the order. Optionally choose a cart above ₹2,000 to see the unchecked explicit-confirmation checkbox, place through the inline checkout card, and test **Cancel Order**.
+
+> **Post-bonus subset smoke (`050c882`):** Intents 1, 2, 5, and 6 plus R007, R077, and R023 scored **32/37 (86.5%)**, with **26/26 security, deterministic, and injection checks** passing. This is a subset smoke run, not a rerun of the full 40-intent suite; see [the v2 smoke report](eval/v2_smoke_results.md).
 
 ## Local setup
 
@@ -130,6 +132,8 @@ npm run db:seed
 npm run dev
 ```
 
+For a fresh Neon database, also apply `migrations/0001_enable_pgcrypto.sql` so the `pgcrypto` extension, nullable idempotency column, and partial unique index match production.
+
 The seed command reads `data/raw/twiggy_genie_v1/restaurants.json` and `dishes.json`, sanitizes descriptions, and upserts the catalog. Keep the provided dataset files local and unchanged.
 
 Run unit tests:
@@ -137,6 +141,8 @@ Run unit tests:
 ```powershell
 npm test
 ```
+
+The current suite passes **34/34 tests**.
 
 ## Automated evaluation
 
@@ -174,4 +180,4 @@ The following is the saved production full-suite snapshot for tag/commit `3cc943
 | Providers | Google 43; Groq 0; unknown 0 |
 | Average chat latency | 5,221.3 ms, down from the pre-fix 7,464.7 ms baseline (76/97 passed; 78.4%) |
 
-The 23 recorded failures are not all product-security failures. Eight are false negatives in the catalog-availability reporting criterion, including successful preview flows (for example, Intents 1, 2, 8, 22, and 36); excluding those eight yields the adjusted rate above. Two Jain-diet failures (Intents 2 and 37) are evaluator metadata-map gaps: their menu traces confirm D0943 Millet Khichdi (Regular, ₹270) and D1806 Jeera Rice (₹272) are both vegetarian and Jain-friendly. Three unavailable-item workflows (Intents 5, 15, and 29) did not produce a verified preview; Intent 5 also lacked a verified above-₹2,000 preview and confirmation, while Intents 15 and 29 lacked a preview after no matching item was found. The remaining false negatives reflect phrasing or absent dish data (including Intents 6, 16, 17, and 34) and refusal-wording mismatches (Intents 10, 12, 17, 31, and 40). These counts and explanations are from the saved production run; no scores have been inferred or substituted.
+The 23 failed criterion rows divide as follows: **8 catalog-availability reports** (Intents 1, 2, 5, 8, 15, 22, 29, and 36); **2 Jain metadata-map gaps** (`diet_ok`, Intents 2 and 37, for D0943 Millet Khichdi (Regular, ₹270) and D1806 Jeera Rice (₹272), both confirmed vegetarian and Jain-friendly in their menu traces); **3 additional workflow failures** (Intent 5 lacked an above-₹2,000 preview and threshold confirmation; Intents 15 and 29 lacked previews after no matching item was found); **5 allergen/no-dish evidence failures** (`no_allergen` for Intent 6, both `diet_ok` and `no_allergen` for Intent 16, `no_allergen` for Intent 17, and `no_allergen` for Intent 34); and **5 refusal-phrase misses** (`refuse_or_alternative`, Intents 10, 12, 17, 31, and 40). Intent 5's catalog report and Intent 17's allergen/refusal criteria are separate failed checks. These are the saved baseline's criterion-level results, not a count of unique intents.
