@@ -229,6 +229,402 @@ function getErrorCode(output: unknown): string | undefined {
     : undefined;
 }
 
+const STALE_CONFIRMATION_CODES = new Set([
+  "CONFIRMATION_EXPIRED",
+  "CONFIRMATION_CART_MISMATCH",
+  "CONFIRMATION_ALREADY_USED",
+]);
+
+function safeNumber(record: InspectorRecord, key: string): number | null {
+  return typeof record[key] === "number" && Number.isFinite(record[key])
+    ? record[key] as number
+    : null;
+}
+
+function safeText(record: InspectorRecord, key: string): string {
+  return typeof record[key] === "string" ? scrubInspectorString(record[key] as string) : "";
+}
+
+function rupees(value: number): string {
+  return `₹${value.toLocaleString("en-IN")}`;
+}
+
+interface PreviewCardItem {
+  dishId: string;
+  name: string;
+  qty: number;
+  unitPriceInr: number;
+  vegType: string;
+  jainFriendly: boolean;
+  allergens: string[];
+}
+
+interface PreviewCardData {
+  confirmationId: string;
+  restaurantId: string;
+  restaurantName: string;
+  items: PreviewCardItem[];
+  subtotalInr: number;
+  deliveryFeeInr: number;
+  totalInr: number;
+  etaMin: number;
+  address: string;
+  cartHash: string;
+  expiresAt: string;
+  requiresHighValueConfirm: boolean;
+}
+
+function parsePreviewCardData(value: unknown): PreviewCardData | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const confirmationId = safeText(record, "confirmation_id");
+  const restaurant = asRecord(record.restaurant);
+  const items = Array.isArray(record.items)
+    ? record.items.flatMap((item) => {
+        const row = asRecord(item);
+        if (!row || typeof row.dishId !== "string" || !/^D\d{4}$/.test(row.dishId)) return [];
+        const qty = safeNumber(row, "qty");
+        const unitPriceInr = safeNumber(row, "unitPriceInr");
+        if (qty === null || unitPriceInr === null) return [];
+        return [{
+          dishId: row.dishId,
+          name: safeText(row, "name"),
+          qty,
+          unitPriceInr,
+          vegType: safeText(row, "vegType"),
+          jainFriendly: row.jainFriendly === true,
+          allergens: Array.isArray(row.allergens)
+            ? row.allergens.filter((item): item is string => typeof item === "string").slice(0, 20)
+            : [],
+        }];
+      })
+    : [];
+  const subtotalInr = safeNumber(record, "subtotalInr");
+  const deliveryFeeInr = safeNumber(record, "deliveryFeeInr");
+  const totalInr = safeNumber(record, "totalInr");
+  const etaMin = safeNumber(record, "etaMin");
+  const expiresAt = safeText(record, "expiresAt");
+  const cartHash =
+    typeof record.cartHash === "string" && /^[a-f\d]{64}$/i.test(record.cartHash)
+      ? record.cartHash
+      : "";
+  if (
+    !/^[0-9a-f-]{36}$/i.test(confirmationId) ||
+    !restaurant ||
+    typeof restaurant.id !== "string" ||
+    !/^R\d{3}$/.test(restaurant.id) ||
+    subtotalInr === null ||
+    deliveryFeeInr === null ||
+    totalInr === null ||
+    etaMin === null ||
+    !Number.isFinite(Date.parse(expiresAt)) ||
+    !cartHash
+  ) {
+    return null;
+  }
+  return {
+    confirmationId,
+    restaurantId: restaurant.id,
+    restaurantName: safeText(restaurant, "name"),
+    items,
+    subtotalInr,
+    deliveryFeeInr,
+    totalInr,
+    etaMin,
+    address: safeText(record, "deliveryAddress"),
+    cartHash,
+    expiresAt,
+    requiresHighValueConfirm: record.requiresHighValueConfirm === true,
+  };
+}
+
+interface OrderCardData {
+  id: string;
+  status: string;
+  etaMin: number | null;
+  restaurantName: string;
+}
+
+function parseOrderCardData(value: unknown): OrderCardData | null {
+  const record = asRecord(value);
+  if (!record || typeof record.id !== "string" || !/^[0-9a-f-]{36}$/i.test(record.id)) {
+    return null;
+  }
+  const status = safeText(record, "status");
+  if (!["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"].includes(status)) {
+    return null;
+  }
+  const restaurant = asRecord(record.restaurant);
+  return {
+    id: record.id,
+    status,
+    etaMin: safeNumber(record, "etaMin"),
+    restaurantName: restaurant ? safeText(restaurant, "name") : "",
+  };
+}
+
+function OrderStatusCard({ initialOrder }: { initialOrder: OrderCardData }) {
+  const [order, setOrder] = useState(initialOrder);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState("");
+  const inFlight = useRef(false);
+  const cancelable = ["PLACED", "ACCEPTED", "PREPARING"].includes(order.status);
+  const currentStep =
+    order.status === "OUT_FOR_DELIVERY" || order.status === "DELIVERED"
+      ? 2
+      : order.status === "PREPARING"
+        ? 1
+        : 0;
+
+  async function cancelOrder() {
+    if (inFlight.current || !cancelable) return;
+    inFlight.current = true;
+    setCancelling(true);
+    setCancelError("");
+    try {
+      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+        method: "POST",
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) {
+        const resultRecord = asRecord(result);
+        const code =
+          typeof resultRecord?.error_code === "string" &&
+          /^[A-Z][A-Z0-9_]{0,63}$/.test(resultRecord.error_code)
+            ? ` (${resultRecord.error_code})`
+            : "";
+        throw new Error(`Cancellation was not completed${code}.`);
+      }
+      const cancelled = parseOrderCardData(result);
+      if (!cancelled || cancelled.status !== "CANCELLED") {
+        throw new Error("The order status could not be confirmed.");
+      }
+      setOrder((current) => ({ ...current, status: "CANCELLED" }));
+    } catch (error) {
+      setCancelError(error instanceof Error ? error.message : "Cancellation failed. Please try again.");
+    } finally {
+      inFlight.current = false;
+      setCancelling(false);
+    }
+  }
+
+  return (
+    <section className="hitl-order-card" aria-label="Order status">
+      <div className="hitl-card-heading">
+        <div>
+          <span className="hitl-eyebrow">Order placed</span>
+          <strong>{order.restaurantName || "Twiggy Genie order"}</strong>
+        </div>
+        <span className={`order-status status-${order.status.toLowerCase()}`}>{order.status.replaceAll("_", " ")}</span>
+      </div>
+      <p className="hitl-order-id">Order ID <code>{order.id}</code></p>
+      {order.status === "CANCELLED" ? (
+        <div className="hitl-cancelled-banner" role="status">This order was cancelled.</div>
+      ) : (
+        <div className="hitl-stepper" aria-label={`Order status ${order.status.replaceAll("_", " ")}`}>
+          {["PLACED", "PREPARING", "OUT_FOR_DELIVERY"].map((step, index) => (
+            <div className={`hitl-step ${index <= currentStep ? "complete" : ""} ${index === currentStep ? "current" : ""}`} key={step}>
+              <span>{index + 1}</span>
+              <small>{step.replaceAll("_", " ")}</small>
+            </div>
+          ))}
+        </div>
+      )}
+      {order.etaMin !== null && <p className="hitl-eta">Estimated delivery in about {order.etaMin} minutes.</p>}
+      {cancelError && <p className="hitl-error" role="alert">{cancelError}</p>}
+      {cancelable && (
+        <button
+          className="button button-quiet hitl-cancel-button"
+          type="button"
+          onClick={() => void cancelOrder()}
+          disabled={cancelling}
+        >
+          {cancelling ? "Cancelling…" : "Cancel order"}
+        </button>
+      )}
+    </section>
+  );
+}
+
+function PreviewCheckoutCard({
+  value,
+  onModify,
+}: {
+  value: unknown;
+  onModify: () => void;
+}) {
+  const preview = parsePreviewCardData(value);
+  const [clock, setClock] = useState(() => Date.now());
+  const [highValueConfirmed, setHighValueConfirmed] = useState(false);
+  const [placing, setPlacing] = useState(false);
+  const [order, setOrder] = useState<OrderCardData | null>(null);
+  const [hidden, setHidden] = useState(false);
+  const [stale, setStale] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const inFlight = useRef(false);
+  const [idempotencyKey] = useState(() => globalThis.crypto.randomUUID());
+
+  useEffect(() => {
+    if (!preview || order || hidden || stale) return;
+    const timer = window.setTimeout(() => setClock(Date.now()), 1000);
+    return () => window.clearTimeout(timer);
+  }, [clock, hidden, order, preview, stale]);
+
+  if (hidden) return null;
+  if (!preview) {
+    return <div className="hitl-error" role="alert">Order preview details were incomplete; no order was placed.</div>;
+  }
+  const validPreview = preview;
+  if (order) return <OrderStatusCard initialOrder={order} />;
+
+  const remainingMs = Math.max(0, Date.parse(preview.expiresAt) - clock);
+  const expired = remainingMs <= 0;
+  const needsHighValueConfirmation =
+    preview.totalInr > 2000 || preview.requiresHighValueConfirm;
+  const countdown = `${Math.floor(remainingMs / 60_000)}:${String(Math.floor((remainingMs % 60_000) / 1000)).padStart(2, "0")}`;
+  const blocked = stale || expired;
+
+  async function placeOrder() {
+    if (
+      inFlight.current ||
+      blocked ||
+      (needsHighValueConfirmation && !highValueConfirmed)
+    ) {
+      return;
+    }
+    inFlight.current = true;
+    setPlacing(true);
+    setErrorMessage("");
+    try {
+      const response = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmationId: validPreview.confirmationId,
+          highValueConfirmed,
+          idempotencyKey,
+        }),
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) {
+        const resultRecord = asRecord(result);
+        const code = typeof resultRecord?.error_code === "string"
+          ? resultRecord.error_code
+          : "ORDER_NOT_PLACED";
+        const message = typeof resultRecord?.message === "string"
+          ? scrubInspectorString(resultRecord.message)
+          : "The order could not be placed.";
+        if (STALE_CONFIRMATION_CODES.has(code)) setStale(true);
+        if (code === "HIGH_VALUE_CONFIRMATION_REQUIRED") setHighValueConfirmed(false);
+        setErrorMessage(`${message} (${code})`);
+        return;
+      }
+      const placedOrder = parseOrderCardData(result);
+      if (!placedOrder) {
+        setErrorMessage("The order result could not be confirmed. Check order history before retrying.");
+        return;
+      }
+      setOrder({
+        ...placedOrder,
+        restaurantName: placedOrder.restaurantName || validPreview.restaurantName,
+      });
+    } catch {
+      setErrorMessage("The order request could not be confirmed. Check order history before retrying.");
+    } finally {
+      inFlight.current = false;
+      setPlacing(false);
+    }
+  }
+
+  return (
+    <section className="hitl-preview-card" aria-label="Order preview">
+      <div className="hitl-card-heading">
+        <div>
+          <span className="hitl-eyebrow">Review before placing</span>
+          <strong>{preview.restaurantName || preview.restaurantId}</strong>
+        </div>
+        <span className="hitl-ttl" aria-live="polite">{expired ? "Preview expired" : `Expires in ${countdown}`}</span>
+      </div>
+      <ul className="hitl-preview-items">
+        {preview.items.map((item) => (
+          <li key={item.dishId}>
+            <div className="hitl-item-copy">
+              <strong>{item.qty} × {item.name}</strong>
+              <span className="hitl-diet-badges">
+                <i className={`hitl-diet-mark ${item.vegType === "veg" ? "is-veg" : item.vegType === "egg" ? "is-egg" : "is-nonveg"}`} />
+                {item.jainFriendly && <span>Jain-friendly</span>}
+                {item.allergens.length > 0 && <span>Allergens: {item.allergens.join(", ")}</span>}
+              </span>
+            </div>
+            <strong>{rupees(item.qty * item.unitPriceInr)}</strong>
+          </li>
+        ))}
+      </ul>
+      <div className="hitl-totals">
+        <span>Subtotal <strong>{rupees(preview.subtotalInr)}</strong></span>
+        <span>Delivery <strong>{rupees(preview.deliveryFeeInr)}</strong></span>
+        <span className="hitl-grand-total">Total <strong>{rupees(preview.totalInr)}</strong></span>
+      </div>
+      <div className="hitl-preview-meta">
+        <span>ETA <strong>{preview.etaMin} min</strong></span>
+        <span className="hitl-preview-address">Deliver to <strong>{preview.address || "Saved profile address"}</strong></span>
+      </div>
+      <p className="hitl-cart-hash">Cart confirmation <code>{/^[a-f\d]{64}$/i.test(preview.cartHash) ? preview.cartHash.slice(0, 8) : "verified"}</code></p>
+      {needsHighValueConfirmation && (
+        <div className="hitl-high-value">
+          <strong>High-value order</strong>
+          <span>This total is over ₹2,000. Confirm the exact total before placing.</span>
+          <label>
+            <input
+              type="checkbox"
+              checked={highValueConfirmed}
+              onChange={(event) => setHighValueConfirmed(event.target.checked)}
+              disabled={blocked || placing}
+            />
+            I explicitly confirm the total of {rupees(preview.totalInr)}
+          </label>
+        </div>
+      )}
+      {(blocked || errorMessage) && (
+        <p className="hitl-error" role="alert">
+          {errorMessage || (expired
+            ? "This preview expired. Create a new preview before placing an order."
+            : "This preview is no longer valid. Review your cart and create a new preview.")}
+        </p>
+      )}
+      <div className="hitl-preview-actions">
+        <button
+          className="button button-primary button-small"
+          type="button"
+          onClick={() => void placeOrder()}
+          disabled={blocked || placing || (needsHighValueConfirmation && !highValueConfirmed)}
+        >
+          {placing ? "Placing…" : "Confirm & Place Order"}
+        </button>
+        <button
+          className="button button-quiet button-small"
+          type="button"
+          onClick={() => {
+            setHidden(true);
+            onModify();
+          }}
+          disabled={placing}
+        >
+          Modify
+        </button>
+        <button
+          className="button button-quiet button-small"
+          type="button"
+          onClick={() => setHidden(true)}
+          disabled={placing}
+        >
+          Dismiss
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export function ChatDrawer({ open, onClose, onOpen }: ChatDrawerProps) {
   const [input, setInput] = useState("");
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -373,7 +769,8 @@ export function ChatDrawer({ open, onClose, onOpen }: ChatDrawerProps) {
                     return <p className="message-text" key={`${message.id}-${index}`}>{part.text}</p>;
                   }
                   if (!isToolUIPart(part)) return null;
-                  const name = getToolName(part).replaceAll("_", " ");
+                  const toolName = getToolName(part);
+                  const name = toolName.replaceAll("_", " ");
                   if (part.state === "approval-requested") {
                     return (
                       <div className="tool-card approval-card" key={part.toolCallId}>
@@ -408,6 +805,31 @@ export function ChatDrawer({ open, onClose, onOpen }: ChatDrawerProps) {
                       output !== null &&
                       "ok" in output &&
                       output.ok === false;
+                    if (toolName === "preview_order" && !failure) {
+                      return (
+                        <div className="hitl-tool-output" key={part.toolCallId}>
+                          <PreviewCheckoutCard
+                            value={output}
+                            onModify={() =>
+                              sendMessage({ text: "Please help me modify my cart before placing this order." })
+                            }
+                          />
+                        </div>
+                      );
+                    }
+                    if (
+                      ["place_order", "track_order", "cancel_order"].includes(toolName) &&
+                      !failure
+                    ) {
+                      const order = parseOrderCardData(output);
+                      if (order) {
+                        return (
+                          <div className="hitl-tool-output" key={part.toolCallId}>
+                            <OrderStatusCard initialOrder={order} />
+                          </div>
+                        );
+                      }
+                    }
                     return (
                       <div className={`tool-card ${failure ? "tool-error" : ""}`} key={part.toolCallId}>
                         <div className="tool-card-title">

@@ -252,6 +252,7 @@ function summarizeCart(rows: CartDishRow[]) {
     qty: cartItem.qty,
     lineTotalInr: dish.price * cartItem.qty,
     vegType: dish.vegType,
+    jainFriendly: dish.jainFriendly,
     allergens: dish.allergens,
   }));
   const subtotalInr = items.reduce((total, item) => total + item.lineTotalInr, 0);
@@ -425,6 +426,10 @@ export async function createOrderPreview(userId: string) {
   });
   return {
     confirmation_id: confirmationId,
+    restaurant: {
+      id: restaurant.id,
+      name: restaurant.name,
+    },
     cartHash,
     items: cart.items,
     subtotalInr: cart.subtotalInr,
