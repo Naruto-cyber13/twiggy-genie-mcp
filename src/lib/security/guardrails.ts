@@ -151,6 +151,45 @@ export function computeCartHash(
   return createHash("sha256").update(canonicalCart).digest("hex");
 }
 
+export interface ConfirmationCartLine {
+  dishId: string;
+  qty: number;
+  unitPriceInr: number;
+}
+
+export function canonicalizeConfirmationCart(input: {
+  userId: string;
+  restaurantId: string;
+  items: ReadonlyArray<ConfirmationCartLine>;
+  subtotalInr: number;
+  deliveryFeeInr: number;
+  totalInr: number;
+}): string {
+  const lines = [...input.items]
+    .sort((left, right) => left.dishId.localeCompare(right.dishId))
+    .map(({ dishId, qty, unitPriceInr }) => `${dishId}:${qty}:${unitPriceInr}`)
+    .join("|");
+  return [
+    input.userId,
+    input.restaurantId,
+    lines,
+    input.subtotalInr,
+    input.deliveryFeeInr,
+    input.totalInr,
+  ].join("|");
+}
+
+export function computeConfirmationCartHash(input: {
+  userId: string;
+  restaurantId: string;
+  items: ReadonlyArray<ConfirmationCartLine>;
+  subtotalInr: number;
+  deliveryFeeInr: number;
+  totalInr: number;
+}): string {
+  return createHash("sha256").update(canonicalizeConfirmationCart(input)).digest("hex");
+}
+
 export interface UserGuardrailProfile {
   diet: string;
   allergens?: string[] | null;

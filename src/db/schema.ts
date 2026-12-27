@@ -10,7 +10,7 @@ import {
   timestamp,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { InferSelectModel } from "drizzle-orm";
+import { sql, type InferSelectModel } from "drizzle-orm";
 
 export const dietEnum = pgEnum("diet", ["veg", "jain", "eggetarian", "nonveg"]);
 export const vegTypeEnum = pgEnum("veg_type", ["veg", "egg", "nonveg"]);
@@ -157,13 +157,18 @@ export const orders = pgTable("orders", {
     .notNull()
     .unique()
     .references(() => orderPreviews.confirmationId),
+  idempotencyKey: text("idempotency_key"),
   placedAt: timestamp("placed_at", { withTimezone: true }).notNull().defaultNow(),
   acceptedAt: timestamp("accepted_at", { withTimezone: true }),
   preparingAt: timestamp("preparing_at", { withTimezone: true }),
   outForDeliveryAt: timestamp("out_for_delivery_at", { withTimezone: true }),
   deliveredAt: timestamp("delivered_at", { withTimezone: true }),
   cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
-});
+}, (table) => [
+  uniqueIndex("orders_user_idempotency_key_unique")
+    .on(table.userId, table.idempotencyKey)
+    .where(sql`${table.idempotencyKey} IS NOT NULL`),
+]);
 
 export const orderItems = pgTable("order_items", {
   id: text("id").primaryKey(),

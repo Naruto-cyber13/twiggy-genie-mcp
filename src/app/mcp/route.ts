@@ -167,8 +167,9 @@ const handler = createMcpHandler(
         description:
           "Place an order only with a valid order preview; totals above INR 2000 require explicit confirmation.",
         inputSchema: z.object({
-          confirmation_id: z.string().uuid(),
+          confirmation_id: z.string().uuid().optional(),
           confirm_high_value: z.boolean().optional(),
+          idempotency_key: z.string().trim().min(1).max(128).optional(),
         }),
       },
       async (args, context) =>
@@ -176,6 +177,7 @@ const handler = createMcpHandler(
           placeOrder(authenticatedUserId(context), {
             confirmationId: args.confirmation_id,
             confirmHighValue: args.confirm_high_value,
+            idempotencyKey: args.idempotency_key,
           }),
         ),
     );

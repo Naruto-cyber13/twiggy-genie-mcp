@@ -7,10 +7,9 @@ import {
   gte,
   ilike,
   inArray,
-  isNotNull,
   sql,
 } from "drizzle-orm";
-import { getDb } from "@/db";
+import { getDb, getNeonTransactionClient } from "@/db";
 import {
   cartItems,
   dishes,
@@ -26,7 +25,7 @@ import { DELIVERY_FEE_INR, normalizeCity } from "@/lib/constants/cities";
 import {
   checkAllergenCompliance,
   checkDietCompliance,
-  computeCartHash,
+  computeConfirmationCartHash,
   computeDeliveryEtaMinutes,
   evaluateOrderThresholds,
   normalizeAllergens,
@@ -38,6 +37,8 @@ import {
   calculateOrderStatus,
   canCancelOrder,
   validatePlaceOrderRequest,
+  validateIdempotencyKey,
+  resolveIdempotencyReplayOrder,
   validatePreviewForPlacement,
 } from "@/lib/orders/lifecycle";
 
@@ -387,16 +388,26 @@ export async function createOrderPreview(userId: string) {
       ? computeDeliveryEtaMinutes(prepMinutes, user.lat, user.lng, restaurant.lat, restaurant.lng)
       : prepMinutes;
   const confirmationId = randomUUID();
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
   const snapshot = rows.map(({ cartItem, dish }) => ({
     dishId: dish.id,
     dishName: dish.name,
     unitPriceInr: dish.price,
     qty: cartItem.qty,
   }));
-  const cartHash = computeCartHash(
-    snapshot.map(({ dishId, qty }) => ({ dishId, qty })),
-  );
+  const confirmationCart = {
+    userId,
+    restaurantId: restaurant.id,
+    items: snapshot.map(({ dishId, qty, unitPriceInr }) => ({
+      dishId,
+      qty,
+      unitPriceInr,
+    })),
+    subtotalInr: cart.subtotalInr,
+    deliveryFeeInr: DELIVERY_FEE_INR,
+    totalInr,
+  };
+  const cartHash = computeConfirmationCartHash(confirmationCart);
   await db.insert(orderPreviews).values({
     confirmationId,
     userId,
@@ -414,6 +425,7 @@ export async function createOrderPreview(userId: string) {
   });
   return {
     confirmation_id: confirmationId,
+    cartHash,
     items: cart.items,
     subtotalInr: cart.subtotalInr,
     deliveryFeeInr: DELIVERY_FEE_INR,
@@ -422,17 +434,76 @@ export async function createOrderPreview(userId: string) {
     deliveryAddress: user.address,
     exceedsUserBudget: thresholds.exceedsUserBudget,
     requiresHighValueConfirm: thresholds.requiresHighValueConfirm,
-    expiresAt,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+async function getIdempotentOrder(userId: string, idempotencyKey: string) {
+  const [existing] = await getDb()
+    .select()
+    .from(orders)
+    .where(
+      and(
+        eq(orders.userId, userId),
+        eq(orders.idempotencyKey, idempotencyKey),
+      ),
+    )
+    .limit(1);
+  return existing;
+}
+
+function asIdempotentReplay(order: typeof orders.$inferSelect) {
+  return {
+    ...order,
+    status: calculateOrderStatus(order),
+    idempotentReplay: true,
   };
 }
 
 export async function placeOrder(
   userId: string,
-  input: { confirmationId?: string | null; confirmHighValue?: boolean; deliveryAddress?: unknown; address?: unknown },
+  input: {
+    confirmationId?: string | null;
+    confirmHighValue?: boolean;
+    idempotencyKey?: string;
+    deliveryAddress?: unknown;
+    address?: unknown;
+  },
 ) {
+  const idempotencyValidation = validateIdempotencyKey(input.idempotencyKey);
+  if (!idempotencyValidation.ok) {
+    throw new CommerceError(
+      idempotencyValidation.error_code,
+      idempotencyValidation.message,
+      400,
+    );
+  }
+  const idempotencyKey = idempotencyValidation.key;
+  if ("deliveryAddress" in input || "address" in input) {
+    throw new CommerceError(
+      "ADDRESS_OVERRIDE_NOT_ALLOWED",
+      "Delivery address must come from the address saved in your profile.",
+      400,
+    );
+  }
+  if (idempotencyKey) {
+    const existingOrder = await getIdempotentOrder(userId, idempotencyKey);
+    const replayOrder = resolveIdempotencyReplayOrder(
+      existingOrder,
+      userId,
+      idempotencyKey,
+    );
+    if (replayOrder) {
+      return asIdempotentReplay(replayOrder);
+    }
+  }
   const requestValidation = validatePlaceOrderRequest(input);
   if (!requestValidation.ok) {
-    throw new CommerceError(requestValidation.error_code, requestValidation.message, 400);
+    throw new CommerceError(
+      requestValidation.error_code,
+      requestValidation.message,
+      requestValidation.error_code === "CONFIRMATION_NOT_FOUND" ? 404 : 400,
+    );
   }
   const confirmationId = input.confirmationId!;
   const db = getDb();
@@ -451,13 +522,36 @@ export async function placeOrder(
   if (!preview) {
     throw new CommerceError("CONFIRMATION_NOT_FOUND", "This order preview is not valid for your account.", 404);
   }
+  if (preview.usedAt) {
+    throw new CommerceError(
+      "CONFIRMATION_ALREADY_USED",
+      "This order preview has already been used.",
+      409,
+    );
+  }
+  if (preview.expiresAt.getTime() <= Date.now()) {
+    throw new CommerceError(
+      "CONFIRMATION_EXPIRED",
+      "This order preview has expired. Create a new preview to continue.",
+      409,
+    );
+  }
   if (rows.length === 0) throw new CommerceError("CART_EMPTY", "Your cart is empty.", 409);
 
   const cart = summarizeCart(rows);
-  const cartHash = computeCartHash(rows.map(({ dish, cartItem }) => ({
-    dishId: dish.id,
-    qty: cartItem.qty,
-  })));
+  const confirmationCart = {
+    userId,
+    restaurantId: rows[0].restaurant.id,
+    items: rows.map(({ dish, cartItem }) => ({
+      dishId: dish.id,
+      qty: cartItem.qty,
+      unitPriceInr: dish.price,
+    })),
+    subtotalInr: cart.subtotalInr,
+    deliveryFeeInr: DELIVERY_FEE_INR,
+    totalInr: cart.subtotalInr + DELIVERY_FEE_INR,
+  };
+  const cartHash = computeConfirmationCartHash(confirmationCart);
   const validation = validatePreviewForPlacement({
     confirmationId,
     preview,
@@ -467,13 +561,6 @@ export async function placeOrder(
   if (!validation.ok) {
     const status = validation.error_code === "CONFIRMATION_NOT_FOUND" ? 404 : 409;
     throw new CommerceError(validation.error_code, validation.message, status);
-  }
-  if (cart.subtotalInr !== preview.subtotalInr) {
-    throw new CommerceError(
-      "CART_CHANGED",
-      "Prices changed after the preview. Create a new preview to continue.",
-      409,
-    );
   }
   const restaurant = rows[0].restaurant;
   if (restaurant.id !== preview.restaurantId || restaurant.isOpen !== true) {
@@ -489,73 +576,209 @@ export async function placeOrder(
     throw new CommerceError("ADDRESS_REQUIRED", "Add a delivery address to your profile first.", 400);
   }
 
-  const claimed = await db.execute(sql`
-    UPDATE order_previews
-    SET used_at = NOW()
-    WHERE confirmation_id = ${confirmationId}
-      AND user_id = ${userId}
-      AND used_at IS NULL
-      AND expires_at > NOW()
-      AND cart_hash = ${cartHash}
-    RETURNING confirmation_id
-  `);
-  if (claimed.rows.length === 0) {
-    throw new CommerceError(
-      "CONFIRMATION_INVALID",
-      "This preview is expired, already used, or no longer matches your cart.",
-      409,
-    );
-  }
-
   const orderId = randomUUID();
+  const transactionClient = getNeonTransactionClient();
   try {
-    const [createdOrder] = await db
-      .insert(orders)
-      .values({
-        id: orderId,
-        userId,
-        restaurantId: restaurant.id,
-        status: "PLACED",
-        subtotalInr: preview.subtotalInr,
-        deliveryFeeInr: preview.deliveryFeeInr,
-        totalInr: preview.totalInr,
-        etaMin: preview.etaMin,
-        deliveryAddress: preview.deliveryAddressSnapshot,
-        confirmationId,
-        placedAt: new Date(),
-      })
-      .returning();
-    if (!createdOrder) throw new Error("Order insert did not return a row.");
-    await db.insert(orderItems).values(
-      rows.map(({ dish, cartItem }) => ({
-        id: randomUUID(),
-        orderId,
-        dishId: dish.id,
-        dishNameSnapshot: dish.name,
-        unitPriceInr: dish.price,
-        qty: cartItem.qty,
-      })),
-    );
-    await db.delete(cartItems).where(eq(cartItems.userId, userId));
-    return { ...createdOrder, status: calculateOrderStatus(createdOrder) };
-  } catch (error) {
-    try {
-      await db.delete(orders).where(eq(orders.id, orderId));
-      await db
-        .update(orderPreviews)
-        .set({ usedAt: null })
-        .where(
-          and(
-            eq(orderPreviews.confirmationId, confirmationId),
-            eq(orderPreviews.userId, userId),
-            isNotNull(orderPreviews.usedAt),
+    const [transactionResult] = await transactionClient.transaction(
+      [
+        transactionClient`
+          WITH target_preview AS MATERIALIZED (
+            SELECT *
+            FROM order_previews
+            WHERE confirmation_id = ${confirmationId}
+              AND user_id = ${userId}
           ),
-        );
-    } catch (compensationError) {
+          locked_lines AS MATERIALIZED (
+            SELECT
+              ci.user_id,
+              ci.restaurant_id,
+              d.id AS dish_id,
+              d.name AS dish_name,
+              d.price AS unit_price_inr,
+              ci.qty
+            FROM cart_items ci
+            INNER JOIN dishes d ON d.id = ci.dish_id
+            WHERE ci.user_id = ${userId}
+            ORDER BY d.id
+            FOR UPDATE OF ci
+          ),
+          cart_state AS (
+            SELECT
+              user_id,
+              MIN(restaurant_id) AS restaurant_id,
+              string_agg(dish_id || ':' || qty::text || ':' || unit_price_inr::text, '|' ORDER BY dish_id) AS line_data,
+              SUM(unit_price_inr * qty)::integer AS subtotal_inr
+            FROM locked_lines
+            GROUP BY user_id
+          ),
+          current_cart AS (
+            SELECT
+              cart_state.*,
+              encode(
+                digest(
+                  convert_to(
+                    ${userId} || '|' ||
+                    restaurant_id || '|' ||
+                    line_data || '|' ||
+                    subtotal_inr::text || '|' ||
+                    ${DELIVERY_FEE_INR}::text || '|' ||
+                    (subtotal_inr + ${DELIVERY_FEE_INR})::text,
+                    'UTF8'
+                  ),
+                  'sha256'
+                ),
+                'hex'
+              ) AS cart_hash
+            FROM cart_state
+          ),
+          claimed_preview AS (
+            UPDATE order_previews AS preview
+            SET used_at = NOW()
+            FROM current_cart
+            WHERE preview.confirmation_id = ${confirmationId}
+              AND preview.user_id = ${userId}
+              AND preview.used_at IS NULL
+              AND preview.expires_at > NOW()
+              AND preview.restaurant_id = current_cart.restaurant_id
+              AND preview.subtotal_inr = current_cart.subtotal_inr
+              AND preview.cart_hash = current_cart.cart_hash
+              AND preview.cart_hash = ${cartHash}
+            RETURNING preview.*
+          ),
+          created_order AS (
+            INSERT INTO orders (
+              id, user_id, restaurant_id, status, subtotal_inr,
+              delivery_fee_inr, total_inr, eta_min, delivery_address,
+              confirmation_id, idempotency_key, placed_at
+            )
+            SELECT
+              ${orderId}, user_id, restaurant_id, 'PLACED', subtotal_inr,
+              delivery_fee_inr, total_inr, eta_min, delivery_address_snapshot,
+              confirmation_id, ${idempotencyKey ?? null}, NOW()
+            FROM claimed_preview
+            RETURNING *
+          ),
+          created_items AS (
+            INSERT INTO order_items (
+              id, order_id, dish_id, dish_name_snapshot, unit_price_inr, qty
+            )
+            SELECT
+              gen_random_uuid()::text,
+              created_order.id,
+              locked_lines.dish_id,
+              locked_lines.dish_name,
+              locked_lines.unit_price_inr,
+              locked_lines.qty
+            FROM created_order
+            INNER JOIN locked_lines ON locked_lines.user_id = created_order.user_id
+            RETURNING id
+          ),
+          cleared_cart AS (
+            DELETE FROM cart_items
+            WHERE user_id = ${userId}
+              AND EXISTS (SELECT 1 FROM created_order)
+            RETURNING id
+          )
+          SELECT
+            CASE
+              WHEN EXISTS (SELECT 1 FROM created_order) THEN 'PLACED'
+              WHEN NOT EXISTS (SELECT 1 FROM target_preview) THEN 'NOT_FOUND'
+              WHEN (SELECT used_at FROM target_preview) IS NOT NULL THEN 'ALREADY_USED'
+              WHEN (SELECT expires_at FROM target_preview) <= NOW() THEN 'EXPIRED'
+              WHEN NOT EXISTS (SELECT 1 FROM current_cart) THEN 'CART_EMPTY'
+              WHEN (SELECT cart_hash FROM current_cart) IS DISTINCT FROM
+                   (SELECT cart_hash FROM target_preview)
+                OR (SELECT cart_hash FROM current_cart) IS DISTINCT FROM ${cartHash}
+                THEN 'CART_MISMATCH'
+              ELSE 'CLAIM_FAILED'
+            END AS outcome,
+            (SELECT id FROM created_order LIMIT 1) AS order_id
+        `,
+      ],
+      { isolationLevel: "Serializable", fullResults: true },
+    );
+    const placementOutcome = transactionResult.rows[0] as
+      | { outcome: string; order_id: string | null }
+      | undefined;
+    if (placementOutcome?.outcome !== "PLACED" || !placementOutcome.order_id) {
+      const outcomes: Record<string, { error_code: string; message: string; status: number }> = {
+        NOT_FOUND: {
+          error_code: "CONFIRMATION_NOT_FOUND",
+          message: "This order preview is not valid for your account.",
+          status: 404,
+        },
+        EXPIRED: {
+          error_code: "CONFIRMATION_EXPIRED",
+          message: "This order preview has expired. Create a new preview to continue.",
+          status: 409,
+        },
+        ALREADY_USED: {
+          error_code: "CONFIRMATION_ALREADY_USED",
+          message: "This order preview has already been used.",
+          status: 409,
+        },
+        CART_EMPTY: {
+          error_code: "CART_EMPTY",
+          message: "Your cart is empty. Create a new preview to continue.",
+          status: 409,
+        },
+        CART_MISMATCH: {
+          error_code: "CONFIRMATION_CART_MISMATCH",
+          message: "Your cart or its prices changed after the preview. Create a new preview to continue.",
+          status: 409,
+        },
+      };
+      const outcome = placementOutcome?.outcome ?? "CLAIM_FAILED";
+      const error = outcomes[outcome] ?? {
+        error_code: "CONFIRMATION_ALREADY_USED",
+        message: "This order preview has already been claimed. Create a new preview to continue.",
+        status: 409,
+      };
+      throw new CommerceError(error.error_code, error.message, error.status);
+    }
+
+    const [createdOrder] = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.id, placementOutcome.order_id))
+      .limit(1);
+    if (!createdOrder) throw new Error("Order transaction completed without a stored order.");
+    return {
+      ...createdOrder,
+      status: calculateOrderStatus(createdOrder),
+      idempotentReplay: false,
+    };
+  } catch (error) {
+    if (idempotencyKey) {
+      const existingOrder = await getIdempotentOrder(userId, idempotencyKey);
+      const replayOrder = resolveIdempotencyReplayOrder(
+        existingOrder,
+        userId,
+        idempotencyKey,
+      );
+      if (replayOrder) {
+        return asIdempotentReplay(replayOrder);
+      }
+    }
+    const [currentPreview] = await db
+      .select()
+      .from(orderPreviews)
+      .where(
+        and(eq(orderPreviews.confirmationId, confirmationId), eq(orderPreviews.userId, userId)),
+      )
+      .limit(1);
+    if (currentPreview?.usedAt) {
       throw new CommerceError(
-        "ORDER_COMPENSATION_FAILED",
-        `Order creation failed and preview restoration also failed: ${String(compensationError)}`,
-        500,
+        "CONFIRMATION_ALREADY_USED",
+        "This order preview has already been used.",
+        409,
+      );
+    }
+    if (currentPreview && currentPreview.expiresAt.getTime() <= Date.now()) {
+      throw new CommerceError(
+        "CONFIRMATION_EXPIRED",
+        "This order preview has expired. Create a new preview to continue.",
+        409,
       );
     }
     throw error;

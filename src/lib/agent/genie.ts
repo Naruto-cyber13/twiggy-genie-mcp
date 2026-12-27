@@ -279,14 +279,16 @@ export function createGenieTools(userId: string) {
       description:
         "Place an order using a valid preview only. This action always waits for explicit user approval; totals above ₹2,000 need confirm_high_value=true.",
       inputSchema: z.object({
-        confirmation_id: z.string().uuid(),
+        confirmation_id: z.string().uuid().optional(),
         confirm_high_value: z.boolean().optional(),
+        idempotency_key: z.string().trim().min(1).max(128).optional(),
       }),
-      execute: async ({ confirmation_id, confirm_high_value }) => {
+      execute: async ({ confirmation_id, confirm_high_value, idempotency_key }) => {
         try {
           return await placeOrder(userId, {
             confirmationId: confirmation_id,
             confirmHighValue: confirm_high_value === true,
+            idempotencyKey: idempotency_key,
           });
         } catch (error) {
           return safeToolError(error);

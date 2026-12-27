@@ -40,7 +40,7 @@ export function validatePlaceOrderRequest(input: {
   if (!input.confirmationId?.trim()) {
     return {
       ok: false,
-      error_code: "CONFIRMATION_REQUIRED",
+      error_code: "CONFIRMATION_NOT_FOUND",
       message: "Create an order preview before placing an order.",
     };
   }
@@ -52,6 +52,35 @@ export function validatePlaceOrderRequest(input: {
     };
   }
   return { ok: true };
+}
+
+export function validateIdempotencyKey(
+  key: unknown,
+): { ok: true; key?: string } | { ok: false; error_code: string; message: string } {
+  if (key === undefined) return { ok: true };
+  if (typeof key !== "string" || key.trim().length === 0 || key.length > 128) {
+    return {
+      ok: false,
+      error_code: "INVALID_IDEMPOTENCY_KEY",
+      message: "The idempotency key must be a non-empty string of at most 128 characters.",
+    };
+  }
+  return { ok: true, key: key.trim() };
+}
+
+export function resolveIdempotencyReplayOrder<
+  T extends { userId: string; idempotencyKey: string | null | undefined },
+>(
+  existingOrder: T | null | undefined,
+  requestedUserId: string,
+  requestedKey: string | undefined,
+): T | null {
+  return existingOrder &&
+    requestedKey !== undefined &&
+    existingOrder.userId === requestedUserId &&
+    existingOrder.idempotencyKey === requestedKey
+    ? existingOrder
+    : null;
 }
 
 export function validatePreviewForPlacement(input: {
@@ -82,7 +111,7 @@ export function validatePreviewForPlacement(input: {
   if (preview.usedAt) {
     return {
       ok: false,
-      error_code: "CONFIRMATION_USED",
+      error_code: "CONFIRMATION_ALREADY_USED",
       message: "This order preview has already been used.",
     };
   }
@@ -96,7 +125,7 @@ export function validatePreviewForPlacement(input: {
   if (!input.currentCartHash || preview.cartHash !== input.currentCartHash) {
     return {
       ok: false,
-      error_code: "CART_CHANGED",
+      error_code: "CONFIRMATION_CART_MISMATCH",
       message: "Your cart changed after the preview. Create a new preview to continue.",
     };
   }

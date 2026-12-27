@@ -5,8 +5,9 @@ import { getAuthenticatedUser } from "@/lib/auth";
 
 const placeOrderSchema = z
   .object({
-    confirmation_id: z.string().uuid(),
+    confirmation_id: z.string().uuid().optional(),
     confirm_high_value: z.boolean().optional(),
+    idempotency_key: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 
@@ -38,6 +39,7 @@ export async function POST(request: Request): Promise<Response> {
       await placeOrder(user.id, {
         confirmationId: parsed.data.confirmation_id,
         confirmHighValue: parsed.data.confirm_high_value,
+        idempotencyKey: parsed.data.idempotency_key,
       }),
       { status: 201 },
     );
