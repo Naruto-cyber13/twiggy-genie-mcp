@@ -60,19 +60,19 @@ sequenceDiagram
   User->>UI: Ask Genie to preview the cart
   UI->>API: Authenticated POST /api/chat
   API->>API: Genie invokes preview_order / createOrderPreview
-  API->>DB: Validate profile and cart; store SHA-256 cartHash, expiry, snapshot
+  API->>DB: Validate profile and cart, store SHA-256 cartHash, expiry, snapshot
   Note over API,DB: Preview expires after 5 minutes
   API-->>UI: Preview lines, totals, ETA, saved address, hash, expiresAt
-  UI-->>User: Inline HITL card; >₹2,000 checkbox starts unchecked
+  UI-->>User: Inline HITL card, >₹2,000 checkbox starts unchecked
   User->>UI: Explicitly confirm and place
   UI->>API: Authenticated POST /api/orders<br/>confirmationId, highValueConfirmed, idempotencyKey
   API->>DB: Serializable atomic claim; recheck current cart hash and expiry
-  DB-->>API: Claim once; insert order and lines; clear cart
+  DB-->>API: Claim once, insert order and lines; clear cart
   API-->>UI: Order result
   UI-->>User: Order status stepper
   User->>UI: Cancel while eligible
   UI->>API: Authenticated POST /api/orders/[id]
-  API->>DB: Check ownership and lifecycle; cancel if allowed
+  API->>DB: Check ownership and lifecycle, cancel if allowed
   API-->>UI: Updated order status
 ```
 
@@ -182,7 +182,7 @@ erDiagram
     integer total_inr
     integer eta_min
     text delivery_address
-    text confirmation_id FK_UK
+    text confirmation_id FK,UK
     text idempotency_key
     timestamptz placed_at
     timestamptz accepted_at
